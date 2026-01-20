@@ -1,0 +1,136 @@
+include:
+  - project: 'pcf-engineering/shared/cicd/gitlab-pipelines-library'
+    ref: main
+    file: '/gitlab-ci/web/website-gitlab-ci.yml'
+
+variables:
+  GIT_SUBMODULE_STRATEGY: none
+  ENABLE_PUBLISH_RELEASE_NOTES: "true"
+  NODE_IMAGE_TAG: $NODE_IMAGE_22_LATEST
+  BETA_REPO_URL: "https://gitlab.lblw.ca/pcf-engineering/platforms/cicd/gitops-web-applications-beta.git"
+  APP_NAME: $CI_PROJECT_NAME
+  ALLOWED_MR_TYPES: "feat|fix|ci|docs|refactor"
+  PLAYWRIGHT_PROJECT: "Desktop Chrome - FR"
+
+install:
+  script:
+    - npm config set prefix .
+    - echo "$NPM_RC_FILE" > .npmrc
+    - echo "npm ci"
+    - npm ci
+
+build: 
+  script:
+    - npm run build-prod
+
+deploy-to-beta:
+  stage: deploy
+  image: repo.nonprod.pcfcloud.io/docker/build/node:$NODE_IMAGE_TAG
+  when: manual
+  variables:
+    DEPLOY_ENV:
+      value: "azure"
+  needs:
+    - job: publish-release
+      artifacts: false
+      optional: true
+    - job: publish-snapshot
+      artifacts: true
+      optional: true
+  script: |
+    echo "Deploying to beta environment"
+    git config --global credential.helper store
+    echo "https://$GRGIT_USER:$GRGIT_PASS@gitlab.lblw.ca" > ~/.git-credentials
+    git clone --depth 1 --single-branch $BETA_REPO_URL
+    cd gitops-web-applications-beta/applications/$APP_NAME
+    # Update configs based on environment
+    case "$DEPLOY_ENV" in
+      azure) find . -path "*azure*" -name 'config.yaml' -exec sed -i "s/version: .*/version: $PACKAGE_VERSION/" {} + ;;
+      gcp)   find . -path "*gcp*" -name 'config.yaml' -exec sed -i "s/version: .*/version: $PACKAGE_VERSION/" {} + ;;
+      *)     find . -name 'config.yaml' -exec sed -i "s/version: .*/version: $PACKAGE_VERSION/" {} + ;;
+    esac
+    git config user.name "$(echo "$GRGIT_EMAIL" | sed 's/<.*//')"
+    git config user.email "$(echo "$GRGIT_EMAIL" | sed 's/.*<\(.*\)>/\1/')"
+    git add -A 
+    git commit -m "chore($APP_NAME): Update to version $PACKAGE_VERSION"
+    git push origin main
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - if: '$RUN_PIV_TESTS == "true"'
+      when: never
+    - if: $CI_COMMIT_REF_PROTECTED == "true"
+test:functional-mock:
+  timeout: 120minutes
+  extends: .functional-tests
+  stage: functional-tests
+  script:
+    - echo "run functional tests against mock server"
+    - npm run test:automation -- --project="$PLAYWRIGHT_PROJECT" || TEST_EXIT_CODE=$?
+    - npm run notify:slack
+    - exit ${TEST_EXIT_CODE:-0}
+  variables:
+    NODE_OPTIONS: ""
+  allow_failure: true
+
+test:functional-uat:
+  timeout: 120minutes
+  extends: .functional-tests
+  stage: functional-tests
+  variables:
+    NODE_OPTIONS: ""
+  allow_failure: true
+  script:
+    - echo "run functional tests against uat backend"
+    - npm run test:automation-uat -- --project="$PLAYWRIGHT_PROJECT" || TEST_EXIT_CODE=$?
+    - npm run upload:testrail
+    - exit ${TEST_EXIT_CODE:-0}
+
+piv:test:
+  timeout: 120minutes
+  extends: .piv-tests
+  stage: piv-tests
+  variables:
+    NODE_OPTIONS: ""
+  script:
+    - echo "run piv tests"
+    - npm run test:piv -- --project="$PLAYWRIGHT_PROJECT" || TEST_EXIT_CODE=$?  
+    - npm run upload:testrail
+    - exit ${TEST_EXIT_CODE:-0}
+  artifacts:
+    when: always
+    paths:
+      - playwright-report/
+    expire_in: 1 week
+
+test:functional-sf:
+  timeout: 120minutes
+  extends: .functional-tests
+  stage: functional-tests
+  variables:
+    NODE_OPTIONS: ""
+  allow_failure: true
+  script:
+    - echo "run functional tests against uat backend"
+    - npm run test:automation-sf -- --project="$PLAYWRIGHT_PROJECT" || TEST_EXIT_CODE=$?
+    - npm run upload:testrail
+    - exit ${TEST_EXIT_CODE:-0}
+
+
+
+validate-mr-title:
+  stage: check
+  script: |
+    echo "MR Title: $CI_MERGE_REQUEST_TITLE"
+    echo "Allowed types: $ALLOWED_MR_TYPES"
+    if echo "$CI_MERGE_REQUEST_TITLE" | grep -qE "^($ALLOWED_MR_TYPES)(\(.+\))?:"; then
+      echo "✅ MR title format is valid"
+    else
+      echo "❌ MR title must follow conventional commit format"
+      echo "Allowed types: $(echo $ALLOWED_MR_TYPES | tr '|' ', ')"
+      echo "Format: type(scope): description"
+      echo "Examples: feat: add feature, fix(bug): resolve issue, ci(pipeline): update deploy"
+      exit 1
+    fi
+  rules:
+    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'

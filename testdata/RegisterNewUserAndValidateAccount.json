@@ -1,0 +1,14 @@
+{
+  "testcasename": "RegisterNewUserAndValidateAccount",
+  "random": "Yes",
+  "username": "testuserone",
+  "password": "Test@1234",
+  "firstname": "Albert",
+  "lastname": "John",
+  "address": "123 Test Street",
+  "city": "Toronto",
+  "state": "Ontario",
+  "zipcode": "M4C5A2",
+  "phonenumber": 4372232232,
+  "ssn": 947749925
+}
